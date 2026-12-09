@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { supabase } from '../lib/supabase'
+import { MANABOX_COLUMNS, CONDITION_TO_MANABOX, readBatchFile, normalizeBatch, resolveBatch, toListings, toManaPoolCsv, toManaMintCsv, toUnresolvedCsv, downloadText } from '../lib/rocaBatch'
 import { upsertStoreListing } from '../lib/db'
 import { parseArenaDecklist } from '../lib/deckUtils'
 
@@ -1085,6 +1086,147 @@ Mox Pearl,Beta,LP,1250.00,1,false`
   )
 }
 
+//  Roca Sifter / TCGplayer batch import — converts a scan batch for Mana Mint and ManaPool
+function RocaBatchModal({ onClose, onSaved }) {
+  const [fileName, setFileName] = useState('')
+  const [phase,    setPhase]    = useState('idle') // idle | working | ready
+  const [progress, setProgress] = useState('')
+  const [error,    setError]    = useState(null)
+  const [batch,    setBatch]    = useState(null)   // { items, scans, skipped, resolved, unresolved }
+  const [saving,   setSaving]   = useState(false)
+  const [result,   setResult]   = useState(null)
+
+  const stamp = () => new Date().toISOString().slice(0, 10)
+
+  const handleFile = async (file) => {
+    if (!file) return
+    setError(null); setResult(null); setBatch(null); setFileName(file.name); setPhase('working')
+    try {
+      setProgress('Reading file…')
+      const matrix = await readBatchFile(file)
+      const norm = normalizeBatch(matrix)
+      if (norm.error) throw new Error(norm.error)
+      if (!norm.items.length) throw new Error('No cards found in that file.')
+      const stats = await resolveBatch(norm.items, setProgress)
+      setBatch({ ...norm, ...stats })
+      setPhase('ready')
+    } catch (e) {
+      setError(e.message || String(e)); setPhase('idle')
+    }
+  }
+
+  const addToInventory = async () => {
+    if (!batch) return
+    const sig = `roca-batch:${fileName}:${batch.scans}`
+    try {
+      if (localStorage.getItem(sig) && !window.confirm('This looks like a batch you already added to inventory. Adding it again will double the quantities. Add anyway?')) return
+    } catch { /* ignore */ }
+    setSaving(true); setResult(null)
+    try {
+      const incoming = toListings(batch.items)
+      // Merge into existing listings of the same card/printing/condition instead of duplicating.
+      const existing = await fetchAllListings()
+      const keyOf = (l) => `${l.scryfall_id}|${!!l.is_foil}|${l.condition || 'NM'}`
+      const have = new Map(existing.filter(l => l.scryfall_id && (l.product_type || 'single') === 'single').map(l => [keyOf(l), l]))
+      const toInsert = [], toUpdate = []
+      for (const l of incoming) {
+        const ex = have.get(keyOf(l))
+        if (ex) toUpdate.push({ id: ex.id, qty: (ex.qty_available || 0) + l.qty_available, reactivate: !ex.active })
+        else toInsert.push(l)
+      }
+      for (let i = 0; i < toInsert.length; i += 500) {
+        setProgress(`Adding new listings… ${Math.min(i + 500, toInsert.length)} / ${toInsert.length}`)
+        const { error: insErr } = await supabase.from('store_listings').insert(toInsert.slice(i, i + 500))
+        if (insErr) throw new Error(`${insErr.message} (after ${i} new listings saved)`)
+      }
+      for (let i = 0; i < toUpdate.length; i += 20) {
+        setProgress(`Updating existing listings… ${Math.min(i + 20, toUpdate.length)} / ${toUpdate.length}`)
+        const res = await Promise.all(toUpdate.slice(i, i + 20).map(u =>
+          supabase.from('store_listings').update({ qty_available: u.qty, ...(u.reactivate ? { active: true } : {}) }).eq('id', u.id)))
+        const bad = res.find(r => r.error)
+        if (bad) throw new Error(bad.error.message)
+      }
+      try { localStorage.setItem(sig, '1') } catch { /* ignore */ }
+      setResult({ ok: true, added: toInsert.length, merged: toUpdate.length })
+      setProgress('')
+      onSaved?.()
+    } catch (e) {
+      setResult({ ok: false, message: e.message })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const btn = (primary) => ({ padding: '11px 14px', borderRadius: 10, border: primary ? 'none' : '1px solid var(--border)', background: primary ? '#16a389' : 'var(--bg-hover)', color: primary ? '#000' : 'var(--text-primary)', fontWeight: 800, fontSize: '.84rem', cursor: 'pointer', textAlign: 'left' })
+  const unitCount = batch ? batch.items.filter(i => i.card).reduce((n, i) => n + i.qty, 0) : 0
+
+  return (
+    <>
+      <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.65)', zIndex: 400 }} />
+      <div style={{ position: 'fixed', top: '50%', left: '50%', transform: 'translate(-50%,-50%)', width: 'min(560px,96vw)', maxHeight: '90vh', overflowY: 'auto', background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 18, zIndex: 401, padding: '22px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <div style={{ fontWeight: 800, fontSize: '1rem', color: 'var(--text-primary)' }}>Import Sifter Batch</div>
+          <button onClick={onClose} style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', fontSize: '1.1rem', cursor: 'pointer' }}>✕</button>
+        </div>
+        <div style={{ fontSize: '.74rem', color: 'var(--text-secondary)', marginBottom: 14 }}>
+          Choose the batch exported from the Roca Sifter / TCGplayer (<code>.csv</code> or <code>.xlsx</code>). Every card is matched to its Scryfall ID, so the batch can go straight into Mana Mint or ManaPool.
+        </div>
+
+        <label style={{ display: 'inline-block', padding: '9px 16px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-hover)', color: 'var(--text-primary)', fontWeight: 700, fontSize: '.8rem', cursor: phase === 'working' || saving ? 'not-allowed' : 'pointer', opacity: phase === 'working' || saving ? 0.6 : 1 }}>
+          {fileName ? 'Choose a different file…' : 'Choose batch file…'}
+          <input type="file" accept=".csv,.xlsx,text/csv" disabled={phase === 'working' || saving} style={{ display: 'none' }}
+            onChange={e => { handleFile(e.target.files?.[0]); e.target.value = '' }} />
+        </label>
+        {fileName && <span style={{ marginLeft: 10, fontSize: '.74rem', color: 'var(--text-secondary)' }}>{fileName}</span>}
+
+        {phase === 'working' && (
+          <div style={{ marginTop: 14, padding: '10px 14px', borderRadius: 8, background: 'var(--bg-hover)', color: 'var(--text-secondary)', fontSize: '.78rem' }}>{progress || 'Working…'}</div>
+        )}
+        {error && (
+          <div style={{ marginTop: 12, padding: '10px 14px', borderRadius: 8, background: 'rgba(239,68,68,.1)', border: '1px solid rgba(239,68,68,.25)', color: '#fca5a5', fontSize: '.78rem' }}>{error}</div>
+        )}
+
+        {phase === 'ready' && batch && (
+          <>
+            <div style={{ marginTop: 14, padding: '12px 14px', borderRadius: 10, background: 'var(--bg-hover)', fontSize: '.8rem', color: 'var(--text-primary)', lineHeight: 1.6 }}>
+              <strong>{batch.scans.toLocaleString()}</strong> scans → <strong>{batch.items.length.toLocaleString()}</strong> unique cards.<br />
+              <span style={{ color: '#4ade80' }}>✓ {batch.resolved.toLocaleString()} matched</span> ({unitCount.toLocaleString()} cards total)
+              {batch.unresolved > 0 && <> · <span style={{ color: '#fbbf24' }}>⚠ {batch.unresolved} couldn’t be matched</span></>}
+            </div>
+            {batch.unresolved > 0 && (
+              <div style={{ marginTop: 8, fontSize: '.74rem', color: 'var(--text-secondary)' }}>
+                Unmatched cards are left out of the outputs below.{' '}
+                <button onClick={() => downloadText(toUnresolvedCsv(batch.items), `unmatched-${stamp()}.csv`)} style={{ background: 'none', border: 'none', color: '#93c5fd', cursor: 'pointer', textDecoration: 'underline', fontSize: '.74rem', padding: 0 }}>Download the list</button>
+              </div>
+            )}
+
+            <div style={{ display: 'grid', gap: 10, marginTop: 14 }}>
+              <button disabled={saving || !batch.resolved} onClick={addToInventory} style={{ ...btn(true), opacity: saving || !batch.resolved ? 0.6 : 1 }}>
+                {saving ? (progress || 'Saving…') : 'Add to Mana Mint inventory'}
+                <div style={{ fontWeight: 500, fontSize: '.7rem', marginTop: 2 }}>New cards are added; cards you already list get their quantity increased.</div>
+              </button>
+              <button disabled={!batch.resolved} onClick={() => downloadText(toManaPoolCsv(batch.items), `manapool-batch-${stamp()}.csv`)} style={btn(false)}>
+                Download ManaPool CSV
+                <div style={{ fontWeight: 500, fontSize: '.7rem', marginTop: 2, color: 'var(--text-secondary)' }}>ManaBox format with Scryfall IDs — upload it in ManaPool’s inventory.</div>
+              </button>
+              <button disabled={!batch.resolved} onClick={() => downloadText(toManaMintCsv(batch.items), `manamint-batch-${stamp()}.csv`)} style={btn(false)}>
+                Download Mana Mint CSV
+                <div style={{ fontWeight: 500, fontSize: '.7rem', marginTop: 2, color: 'var(--text-secondary)' }}>Same columns as Bulk Import, if you’d rather upload it there.</div>
+              </button>
+            </div>
+          </>
+        )}
+
+        {result && (
+          <div style={{ marginTop: 12, padding: '10px 14px', borderRadius: 8, fontSize: '.78rem', background: result.ok ? 'rgba(74,222,128,.08)' : 'rgba(239,68,68,.08)', border: `1px solid ${result.ok ? 'rgba(74,222,128,.25)' : 'rgba(239,68,68,.25)'}`, color: result.ok ? '#4ade80' : '#fca5a5' }}>
+            {result.ok ? `✓ Added ${result.added} new listing${result.added !== 1 ? 's' : ''} and increased ${result.merged} existing one${result.merged !== 1 ? 's' : ''}.` : `Import failed: ${result.message}`}
+          </div>
+        )}
+      </div>
+    </>
+  )
+}
+
 // PostgREST caps a select() at 1000 rows, so page through the whole table.
 async function fetchAllListings(ascending = false) {
   const PAGE = 1000
@@ -1103,14 +1245,6 @@ async function fetchAllListings(ascending = false) {
 
 //  ManaPool / ManaBox CSV codec (shared by export + sync)
 
-// ManaBox export header, exactly as ManaPool expects it.
-const MANABOX_COLUMNS = [
-  'Binder Name', 'Binder Type', 'Name', 'Set code', 'Set name', 'Collector number',
-  'Foil', 'Rarity', 'Quantity', 'ManaBox ID', 'Scryfall ID', 'Purchase price',
-  'Misprint', 'Altered', 'Condition', 'Language', 'Purchase price currency',
-]
-// Our 5 grades → the ManaBox grade that ManaPool collapses back to the same grade.
-const CONDITION_TO_MANABOX = { NM: 'mint', LP: 'near_mint', MP: 'excellent', HP: 'light_played', DMG: 'poor' }
 // ManaBox's 7 grades → our 5 (used when reading a file back in).
 const MANABOX_TO_CONDITION = { mint: 'NM', near_mint: 'LP', excellent: 'MP', good: 'MP', light_played: 'HP', played: 'HP', poor: 'DMG' }
 
@@ -1508,6 +1642,7 @@ function ListingsTab() {
   const [loading,      setLoading]      = useState(true)
   const [showCreate,   setShowCreate]   = useState(false)
   const [showBulk,     setShowBulk]     = useState(false)
+  const [showRoca,     setShowRoca]     = useState(false)
   const [editListing,  setEditListing]  = useState(null)
   const [search,       setSearch]       = useState('')
   const [syncing,      setSyncing]      = useState(false)
@@ -1688,6 +1823,13 @@ function ListingsTab() {
            Bulk Import
         </button>
         <button
+          onClick={() => setShowRoca(true)}
+          title="Convert a Roca Sifter / TCGplayer batch for Mana Mint and ManaPool"
+          style={{ padding: '8px 14px', borderRadius: 8, border: '1px solid rgba(168,85,247,.3)', background: 'rgba(168,85,247,.1)', color: '#d8b4fe', fontWeight: 700, fontSize: '.82rem', cursor: 'pointer', flexShrink: 0 }}
+        >
+          Import Sifter Batch
+        </button>
+        <button
           onClick={() => setShowCreate(true)}
           style={{ padding: '8px 16px', borderRadius: 8, border: 'none', background: '#16a389', color: '#000', fontWeight: 700, fontSize: '.82rem', cursor: 'pointer', flexShrink: 0 }}
         >
@@ -1826,6 +1968,7 @@ function ListingsTab() {
       )}
 
       {showCreate && <CreateListingModal onClose={() => setShowCreate(false)} onSaved={(merged) => { fetchListings(); if (merged) alert('Existing listing found — quantity updated instead of creating a duplicate.') }} />}
+      {showRoca && <RocaBatchModal onClose={() => setShowRoca(false)} onSaved={() => { fetchListings() }} />}
       {showBulk && <BulkImportModal onClose={() => setShowBulk(false)} onSaved={() => { fetchListings() }} />}
       {showExport && <ExportSetupModal listings={listings} onClose={() => setShowExport(false)} onDone={fetchListings} />}
       {showSync && <SyncFromManaPoolModal listings={listings} onClose={() => setShowSync(false)} onDone={fetchListings} />}
