@@ -1,5 +1,6 @@
 import { useRef, useState, useEffect, useMemo } from 'react'
 import { addCard, upsertStoreListing, updateCollectionCard, removeCard } from '../lib/db'
+import { getLastTag, setLastTag, normalizeTag } from '../lib/tags'
 import { supabase } from '../lib/supabase'
 import { CONDITIONS, LANGUAGES } from '../lib/utils'
 import UpgradeModal from '../components/UpgradeModal'
@@ -353,6 +354,7 @@ export default function CameraModal({
   const [scanQty,       setScanQty]       = useState(1)
   const [scanCondition, setScanCondition] = useState('NM')
   const [scanLanguage,  setScanLanguage]  = useState('EN')
+  const [scanTag,       setScanTag]       = useState(() => getLastTag()) // store inventory tag (admin)
 
   // User-adjustable scan guide (persisted). guideRef mirrors it so the scan loop
   // always reads the current rect without re-subscribing. adjustingRef pauses
@@ -744,7 +746,9 @@ export default function CameraModal({
           img_url:     snap.image_uris?.normal || snap.card_faces?.[0]?.image_uris?.normal || null,
           scryfall_id: snap.id || null,
           qty:         addQty,
+          tag:         normalizeTag(scanTag),
         })
+        setLastTag(scanTag)
         showToast(merged ? `✓ Added & stocked +${addQty} ${snap.name}` : `✓ Added & listed ${addQty > 1 ? `${addQty}× ` : ''}${snap.name}`)
       } else {
         showToast(`✓ Added ${addQty > 1 ? `${addQty}× ` : ''}${snap.name}`)
@@ -840,7 +844,9 @@ export default function CameraModal({
         img_url:     snap.image_uris?.normal || snap.card_faces?.[0]?.image_uris?.normal || null,
         scryfall_id: snap.id || null,
         qty:         parseInt(scanQty, 10) || 1,
+        tag:         normalizeTag(scanTag),
       })
+      setLastTag(scanTag)
       setAddedCards(prev => [
         ...prev,
         {
@@ -1520,6 +1526,17 @@ export default function CameraModal({
               >
                 {LANGUAGES.map(l => <option key={l.code} value={l.code} style={{ color: '#000' }}>{l.code}</option>)}
               </select>
+              {isAdmin && (
+                <input
+                  type="text" value={scanTag} maxLength={80}
+                  onChange={e => setScanTag(e.target.value)} aria-label="Inventory tag" placeholder="Tag (box…)"
+                  style={{
+                    background: 'rgba(22,163,137,0.12)', border: '1px solid rgba(22,163,137,0.4)',
+                    borderRadius: '999px', color: '#fff', fontSize: '.72rem', fontWeight: 700,
+                    padding: '5px 10px', outline: 'none', width: 104,
+                  }}
+                />
+              )}
             </div>
 
             {/* Printings panel */}

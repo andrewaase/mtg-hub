@@ -306,7 +306,7 @@ export async function bulkAddCards(cards, userId, { onProgress } = {}) {
 //
 // This means a regular printing and a showcase/extended-art/foil printing of
 // the same card will always be separate store listings with independent pricing.
-export async function upsertStoreListing({ name, set_name, condition, is_foil, price, img_url, scryfall_id, qty = 1 }) {
+export async function upsertStoreListing({ name, set_name, condition, is_foil, price, img_url, scryfall_id, qty = 1, tag = '' }) {
   // Routed through a service-role Netlify function — a direct client INSERT here
   // was being rejected with "new row violates row-level security policy for
   // table store_listings" whenever the card had no existing listing yet (the
@@ -316,7 +316,7 @@ export async function upsertStoreListing({ name, set_name, condition, is_foil, p
   const res = await fetch('/.netlify/functions/upsert-store-listing', {
     method:  'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token || ''}` },
-    body:    JSON.stringify({ name, set_name, condition, is_foil, price, img_url, scryfall_id, qty }),
+    body:    JSON.stringify({ name, set_name, condition, is_foil, price, img_url, scryfall_id, qty, tag }),
   })
   const json = await res.json().catch(() => ({}))
   if (!res.ok) {

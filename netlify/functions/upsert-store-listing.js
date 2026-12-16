@@ -40,6 +40,8 @@ exports.handler = async (event) => {
   }
 
   const { name, set_name, condition, is_foil, price, img_url, scryfall_id, qty } = body
+  // Free-text inventory tag ('box 03', 'rare box', …). Empty = untagged.
+  const tag = String(body.tag ?? '').trim().replace(/\s+/g, ' ').slice(0, 80)
   if (!name || price == null) {
     return { statusCode: 400, headers: corsHeaders(event), body: JSON.stringify({ error: 'name and price are required' }) }
   }
@@ -52,8 +54,9 @@ exports.handler = async (event) => {
   }
 
   try {
-    // Dedup: same scryfall_id (or name, if none) + condition + foil, active listing
-    const filters = new URLSearchParams({ select: 'id,qty_available', active: 'eq.true' })
+    // Dedup: same scryfall_id (or name, if none) + condition + foil
+    // (Hidden / sold-out listings are matched too, so re-stocking one doesn't create a duplicate.)
+    const filters = new URLSearchParams({ select: 'id,qty_available' })
     if (scryfall_id) {
       filters.set('scryfall_id', `eq.${scryfall_id}`)
     } else {
@@ -68,13 +71,25 @@ exports.handler = async (event) => {
     const existingRows = await selRes.json()
     const existing = existingRows?.[0]
 
+    // Stock goes into a tagged location; a DB trigger keeps the listing's
+    // qty_available equal to the sum of its locations.
+    const addStock = async (listingId) => {
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/add_stock_bulk`, {
+        method:  'POST',
+        headers: adminHeaders,
+        body:    JSON.stringify({ rows: [{ listing_id: listingId, tag, qty: qtyNum }] }),
+      })
+      if (!r.ok) throw new Error(`add stock failed: ${await r.text()}`)
+    }
+
     if (existing) {
       const updRes = await fetch(`${SUPABASE_URL}/rest/v1/store_listings?id=eq.${existing.id}`, {
         method:  'PATCH',
         headers: { ...adminHeaders, Prefer: 'return=minimal' },
-        body:    JSON.stringify({ qty_available: (existing.qty_available || 0) + qtyNum, active: true }),
+        body:    JSON.stringify({ active: true }),
       })
       if (!updRes.ok) throw new Error(`update failed: ${await updRes.text()}`)
+      await addStock(existing.id)
       return { statusCode: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(event) }, body: JSON.stringify({ merged: true, id: existing.id }) }
     }
 
@@ -83,11 +98,12 @@ exports.handler = async (event) => {
       headers: { ...adminHeaders, Prefer: 'return=representation' },
       body: JSON.stringify({
         name, set_name: set_name || null, condition: condition || 'NM', is_foil: is_foil || false,
-        price, qty_available: qtyNum, img_url: img_url || null, active: true, scryfall_id: scryfall_id || null,
+        price, qty_available: 0, img_url: img_url || null, active: true, scryfall_id: scryfall_id || null,
       }),
     })
     if (!insRes.ok) throw new Error(`insert failed: ${await insRes.text()}`)
     const [row] = await insRes.json()
+    await addStock(row.id)
     return { statusCode: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(event) }, body: JSON.stringify({ merged: false, id: row.id }) }
   } catch (e) {
     return { statusCode: 500, headers: corsHeaders(event), body: JSON.stringify({ error: e.message }) }

@@ -1,5 +1,9 @@
 // Roca Sifter / TCGplayer "Scan & Identify" batch → Mana Mint + ManaPool formats.
 //
+// An optional "Tag" column (also accepted: "Box", "Location") labels where each scan is stored
+// ("Box 03", "rare box", …). The same card in two boxes stays two rows here; Mana Mint keeps one
+// listing with a tagged location per box, and the ManaPool file sums the quantities.
+//
 // The sifter's TCGplayer export has no Scryfall ID (ManaPool requires one) and
 // only a set *name*, so each card is resolved against Scryfall:
 //   1. set name  → set code        (one /sets call, cached)
@@ -16,6 +20,8 @@ export const MANABOX_COLUMNS = [
 ]
 // Our 5 grades → the ManaBox grade that ManaPool collapses back to the same grade.
 export const CONDITION_TO_MANABOX = { NM: 'mint', LP: 'near_mint', MP: 'excellent', HP: 'light_played', DMG: 'poor' }
+
+import { normalizeTag } from './tags'
 
 const SCRYFALL = 'https://api.scryfall.com'
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
@@ -91,6 +97,7 @@ export function normalizeBatch(matrix) {
     qty:   col('Qty', 'Quantity', 'Total Quantity'),
     set:   col('Set Name', 'Set'),
     tcg:   col('TCGplayer ID', 'TCGplayer Id', 'Product ID'),
+    tag:   col('Tag', 'Box', 'Location'),
   }
   if (c.name < 0 || c.set < 0) {
     return { items: [], scans: 0, skipped: 0, error: 'This doesn’t look like a Roca Sifter / TCGplayer export — I couldn’t find the "Card Name" and "Set Name" columns.' }
@@ -116,8 +123,9 @@ export function normalizeBatch(matrix) {
       name, number: get(r, c.num), setName: get(r, c.set), tcgId: get(r, c.tcg),
       rarity: get(r, c.rar).toLowerCase(), isFoil, condition, lang,
       price: parseFloat(get(r, c.price)), qty,
+      tag: normalizeTag(get(r, c.tag)),
     }
-    const key = [normKey(item.setName), item.number, normKey(name), isFoil, condition, lang, item.tcgId].join('|')
+    const key = [normKey(item.setName), item.number, normKey(name), isFoil, condition, lang, item.tcgId, normKey(item.tag)].join('|')
     const ex = merged.get(key)
     if (ex) { ex.qty += qty; if (isNaN(ex.price) && !isNaN(item.price)) ex.price = item.price }
     else merged.set(key, item)
@@ -242,25 +250,49 @@ export async function resolveBatch(items, onProgress = () => {}) {
 
 // ── Output builders ───────────────────────────────────────────────────────────
 
-// Rows ready to insert into store_listings (resolved cards only).
+// Listings ready for store_listings (resolved cards only): ONE per card + foil + condition,
+// carrying `locations` [{ tag, qty }] — one per box the card was scanned into.
+// (qty_available is derived from the locations in the database.)
 export function toListings(items) {
-  return items.filter(i => i.card).map(i => ({
-    product_type:  'single',
-    name:          i.card.name,
-    set_name:      i.card.setName,
-    condition:     i.condition,
-    is_foil:       i.isFoil,
-    price:         isNaN(i.price) ? 0.01 : i.price,
-    qty_available: i.qty,
-    scryfall_id:   i.card.id,
-    img_url:       i.card.img,
-    active:        true,
-  }))
+  const byKey = new Map()
+  for (const i of items) {
+    if (!i.card) continue
+    const key = `${i.card.id}|${i.isFoil}|${i.condition}`
+    let l = byKey.get(key)
+    if (!l) {
+      l = {
+        product_type: 'single',
+        name:         i.card.name,
+        set_name:     i.card.setName,
+        condition:    i.condition,
+        is_foil:      i.isFoil,
+        price:        isNaN(i.price) ? 0.01 : i.price,
+        scryfall_id:  i.card.id,
+        img_url:      i.card.img,
+        active:       true,
+        locations:    [],
+      }
+      byKey.set(key, l)
+    }
+    const loc = l.locations.find(x => x.tag.toLowerCase() === (i.tag || '').toLowerCase())
+    if (loc) loc.qty += i.qty
+    else l.locations.push({ tag: i.tag || '', qty: i.qty })
+  }
+  return [...byKey.values()]
 }
 
 // ManaBox-format CSV for ManaPool's inventory upload (resolved cards only).
+// ManaPool has no tags, so the same card/foil/condition/language across boxes is one row with the summed quantity.
 export function toManaPoolCsv(items) {
-  const rows = items.filter(i => i.card).map(i => [
+  const byKey = new Map()
+  for (const i of items) {
+    if (!i.card) continue
+    const key = `${i.card.id}|${i.isFoil}|${i.condition}|${i.lang || i.card.lang || 'en'}`
+    const ex = byKey.get(key)
+    if (ex) ex.qty += i.qty
+    else byKey.set(key, { ...i })
+  }
+  const rows = [...byKey.values()].map(i => [
     'Mana Mint', 'list', i.card.name, (i.card.set || '').toUpperCase(),
     i.card.setName || '', i.card.number || '',
     i.isFoil ? 'foil' : 'normal', i.card.rarity || i.rarity || '', i.qty, '',
@@ -270,18 +302,11 @@ export function toManaPoolCsv(items) {
   return MANABOX_COLUMNS.join(',') + '\n' + rows.join('\n')
 }
 
-// CSV in the Bulk Import format (name,set_name,condition,price,qty_available,is_foil).
-export function toManaMintCsv(items) {
-  const rows = toListings(items).map(l =>
-    [l.name, l.set_name, l.condition, money(l.price), l.qty_available, l.is_foil].map(esc).join(','))
-  return 'name,set_name,condition,price,qty_available,is_foil\n' + rows.join('\n')
-}
-
 // Cards that couldn't be matched, so they can be fixed by hand.
 export function toUnresolvedCsv(items) {
   const rows = items.filter(i => !i.card).map(i =>
-    [i.name, i.setName, i.number, i.condition, i.isFoil ? 'foil' : 'normal', i.qty, i.price, i.tcgId].map(esc).join(','))
-  return 'Card Name,Set Name,Card #,Condition,Printing,Qty,Price,TCGplayer ID\n' + rows.join('\n')
+    [i.name, i.setName, i.number, i.condition, i.isFoil ? 'foil' : 'normal', i.qty, i.price, i.tcgId, i.tag].map(esc).join(','))
+  return 'Card Name,Set Name,Card #,Condition,Printing,Qty,Price,TCGplayer ID,Tag\n' + rows.join('\n')
 }
 
 export function downloadText(text, filename) {

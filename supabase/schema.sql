@@ -1,3 +1,4 @@
+-- NOTE: later additions live in supabase/00N_*.sql (e.g. 002_inventory_locations.sql) — run those after this file.
 -- Mana Mint — full Supabase schema (rebuilt from the app code).
 -- Run this ONCE in a brand-new project: Supabase dashboard → SQL Editor → New query → paste → Run.
 -- Safe to re-run (everything is IF NOT EXISTS / CREATE OR REPLACE).

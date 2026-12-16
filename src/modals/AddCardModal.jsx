@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { addCard, upsertStoreListing } from '../lib/db'
+import { getLastTag, setLastTag, normalizeTag } from '../lib/tags'
 import { searchScryfall, getAllPrintings, CONDITIONS, LANGUAGES } from '../lib/utils'
 
 //  Helpers 
@@ -50,6 +51,7 @@ export default function AddCardModal({ onClose, prefill, user, isAdmin, collecti
   const [qty,           setQty]           = useState(1)
   const [condition,     setCondition]     = useState('NM')
   const [language,      setLanguage]      = useState('EN')
+  const [tag,           setTag]           = useState(() => getLastTag()) // store inventory tag (admin)
 
   const inputRef = useRef(null)
 
@@ -207,7 +209,9 @@ export default function AddCardModal({ onClose, prefill, user, isAdmin, collecti
         img_url:     selectedCard.image_uris?.normal || selectedCard.card_faces?.[0]?.image_uris?.normal || null,
         scryfall_id: selectedCard.id || null,
         qty:         card.qty,
+        tag:         normalizeTag(tag),
       })
+      setLastTag(tag)
       showToast(merged
         ? `✓ Added & stocked +${card.qty} ${selectedCard.name}`
         : `✓ Added & listed ${card.qty > 1 ? `${card.qty}× ` : ''}${selectedCard.name}`)
@@ -423,6 +427,16 @@ export default function AddCardModal({ onClose, prefill, user, isAdmin, collecti
               </select>
             </div>
           </div>
+
+          {isAdmin && (
+            <div className="form-group" style={{ marginBottom: '16px' }}>
+              <label className="form-label">Tag (store inventory — box / location)</label>
+              <input
+                type="text" className="form-input" value={tag} maxLength={80}
+                onChange={e => setTag(e.target.value)} placeholder="e.g. Box 03, rare box, 01 — used by Add & List"
+              />
+            </div>
+          )}
 
           {/*  Actions  */}
           <div className="modal-actions">

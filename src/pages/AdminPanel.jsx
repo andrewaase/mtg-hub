@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { MANABOX_COLUMNS, CONDITION_TO_MANABOX, readBatchFile, normalizeBatch, resolveBatch, toListings, toManaPoolCsv, toManaMintCsv, toUnresolvedCsv, downloadText } from '../lib/rocaBatch'
+import { MANABOX_COLUMNS, CONDITION_TO_MANABOX, readBatchFile, normalizeBatch, resolveBatch, toListings, toManaPoolCsv, toUnresolvedCsv, downloadText } from '../lib/rocaBatch'
+import { addStockBulk, insertListingsWithStock, fetchLocationsByListing } from '../lib/inventory'
+import { normalizeTag, tagCompare, tagLabel, sortLocations, getLastTag, setLastTag } from '../lib/tags'
 import { upsertStoreListing } from '../lib/db'
 import { parseArenaDecklist } from '../lib/deckUtils'
 
@@ -357,7 +359,7 @@ const CONDITIONS = ['NM', 'LP', 'MP', 'HP', 'DMG']
 const PRODUCT_FORMATS = ['Draft Booster', 'Set Booster', 'Collector Booster', 'Draft Booster Box', 'Set Booster Box', 'Collector Booster Box', 'Bundle', 'Commander Deck', 'Starter Kit', 'Gift Bundle', 'Other']
 
 function CreateListingModal({ onClose, onSaved }) {
-  const [form,     setForm]     = useState({ product_type: 'single', name: '', set_name: '', condition: 'NM', is_foil: false, price: '', qty_available: 1, img_url: '', active: true, scryfall_id: null, product_format: '', description: '' })
+  const [form,     setForm]     = useState({ product_type: 'single', name: '', set_name: '', condition: 'NM', is_foil: false, price: '', qty_available: 1, img_url: '', active: true, scryfall_id: null, product_format: '', description: '', tag: getLastTag() })
   const [query,    setQuery]    = useState('')
   const [results,  setResults]  = useState([])
   const [searching,setSearching]= useState(false)
@@ -433,22 +435,26 @@ function CreateListingModal({ onClose, onSaved }) {
           img_url:     form.img_url.trim() || null,
           scryfall_id: form.scryfall_id || null,
           qty,
+          tag:         normalizeTag(form.tag),
         })
+        setLastTag(form.tag)
         setSaving(false)
         onSaved(merged)
       } else {
-        const { error: insErr } = await supabase.from('store_listings').insert({
+        const { data: created, error: insErr } = await supabase.from('store_listings').insert({
           product_type:    form.product_type,
           name:            form.name.trim(),
           set_name:        form.set_name.trim() || null,
           price:           parseFloat(form.price),
-          qty_available:   qty,
+          qty_available:   0, // stock arrives via the tagged location below
           img_url:         form.img_url.trim() || null,
           active:          form.active,
           product_format:  form.product_format || null,
           description:     form.description.trim() || null,
-        })
+        }).select('id').single()
         if (insErr) throw new Error(insErr.message)
+        await addStockBulk([{ listing_id: created.id, tag: normalizeTag(form.tag), qty }])
+        setLastTag(form.tag)
         setSaving(false)
         onSaved(false)
       }
@@ -598,6 +604,8 @@ function CreateListingModal({ onClose, onSaved }) {
           )}
 
           {/* Singles: URL display (auto-filled from Scryfall) */}
+          {inp('Tag (box / location — optional)', 'tag', 'text', { placeholder: 'e.g. Box 03, rare box, 01', maxLength: 80 })}
+
           {form.product_type === 'single' && (
             <>
               {form.img_url && (
@@ -678,6 +686,15 @@ function EditListingModal({ listing, onClose, onSaved }) {
     description:    listing.description || '',
     product_type:   listing.product_type || 'single',
   })
+  // Tagged locations ("Box 03" ×2, …). The listing's quantity is the sum; edit it here.
+  const [locRows, setLocRows] = useState(null) // null = loading; [{ id?, tag, qty }]
+  useEffect(() => {
+    let live = true
+    supabase.from('inventory_locations').select('id, tag, qty').eq('listing_id', listing.id)
+      .then(({ data }) => { if (live) setLocRows(sortLocations(data || []).map(r => ({ ...r, qty: String(r.qty) }))) })
+    return () => { live = false }
+  }, [listing.id])
+  const locTotal = (locRows || []).reduce((n, r) => n + (parseInt(r.qty, 10) || 0), 0)
   const [saving,        setSaving]        = useState(false)
   const [err,           setErr]           = useState(null)
   const [imageUploading,setImageUploading]= useState(false)
@@ -711,13 +728,37 @@ function EditListingModal({ listing, onClose, onSaved }) {
         condition:      form.product_type === 'single' ? form.condition : null,
         is_foil:        form.product_type === 'single' ? form.is_foil : false,
         price:          parseFloat(form.price),
-        qty_available:  parseInt(form.qty_available, 10) || 0,
         img_url:        form.img_url.trim() || null,
         active:         form.active,
         product_format: form.product_type === 'sealed' ? (form.product_format || null) : null,
         description:    form.product_type === 'resealed' ? (form.description.trim() || null) : null,
       }).eq('id', listing.id)
       if (updErr) throw new Error(updErr.message)
+
+      // Apply location changes (the DB trigger recomputes the listing quantity).
+      if (locRows) {
+        const clean = locRows.map(r => ({ ...r, tag: normalizeTag(r.tag), qty: parseInt(r.qty, 10) || 0 }))
+        const seen = new Set()
+        for (const r of clean) {
+          if (r.qty <= 0) continue
+          const k = r.tag.toLowerCase()
+          if (seen.has(k)) throw new Error(`Two locations are tagged “${tagLabel(r.tag)}” — combine them into one.`)
+          seen.add(k)
+        }
+        const { data: current } = await supabase.from('inventory_locations').select('id').eq('listing_id', listing.id)
+        const keep = new Set(clean.filter(r => r.id && r.qty > 0).map(r => r.id))
+        const gone = (current || []).map(r => r.id).filter(id => !keep.has(id))
+        if (gone.length) {
+          const { error: delErr } = await supabase.from('inventory_locations').delete().in('id', gone)
+          if (delErr) throw new Error(delErr.message)
+        }
+        for (const r of clean.filter(r => r.id && r.qty > 0)) {
+          const { error: e1 } = await supabase.from('inventory_locations').update({ tag: r.tag, qty: r.qty, updated_at: new Date().toISOString() }).eq('id', r.id)
+          if (e1) throw new Error(e1.message)
+        }
+        const fresh = clean.filter(r => !r.id && r.qty > 0)
+        if (fresh.length) await addStockBulk(fresh.map(r => ({ listing_id: listing.id, tag: r.tag, qty: r.qty })))
+      }
       onSaved()
       onClose()
     } catch (err) {
@@ -762,7 +803,7 @@ function EditListingModal({ listing, onClose, onSaved }) {
                   </select>
                 </div>
                 {inp('Price ($)', 'price', 'number', { required: true, step: '0.01', min: '0.01' })}
-                {inp('Qty', 'qty_available', 'number', { min: '0', style: { padding: '9px 8px' } })}
+                {inp('Qty (total)', 'qty_available', 'number', { disabled: true, value: locRows ? locTotal : '…', title: 'Edit quantities per tag in Locations below', style: { padding: '9px 8px', opacity: .7 } })}
               </div>
               <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer', fontSize: '.82rem', color: 'var(--text-secondary)' }}>
                 <input type="checkbox" checked={form.is_foil} onChange={e => setForm(f => ({ ...f, is_foil: e.target.checked }))} />
@@ -781,7 +822,7 @@ function EditListingModal({ listing, onClose, onSaved }) {
                 </select>
               </div>
               {inp('Price ($)', 'price', 'number', { required: true, step: '0.01', min: '0.01' })}
-              {inp('Qty', 'qty_available', 'number', { min: '0', style: { padding: '9px 8px' } })}
+              {inp('Qty (total)', 'qty_available', 'number', { disabled: true, value: locRows ? locTotal : '…', title: 'Edit quantities per tag in Locations below', style: { padding: '9px 8px', opacity: .7 } })}
             </div>
           )}
 
@@ -789,7 +830,7 @@ function EditListingModal({ listing, onClose, onSaved }) {
             <>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 80px', gap: 10 }}>
                 {inp('Price ($)', 'price', 'number', { required: true, step: '0.01', min: '0.01' })}
-                {inp('Qty', 'qty_available', 'number', { min: '0', style: { padding: '9px 8px' } })}
+                {inp('Qty (total)', 'qty_available', 'number', { disabled: true, value: locRows ? locTotal : '…', title: 'Edit quantities per tag in Locations below', style: { padding: '9px 8px', opacity: .7 } })}
               </div>
               <div>
                 <label style={{ display: 'block', fontSize: '.65rem', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '.5px', marginBottom: 4 }}>Pack Description</label>
@@ -798,6 +839,33 @@ function EditListingModal({ listing, onClose, onSaved }) {
               </div>
             </>
           )}
+
+          {/* Tagged locations */}
+          <div>
+            <label style={{ display: 'block', fontSize: '.65rem', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '.5px', marginBottom: 6 }}>
+              Locations (tag + quantity)
+            </label>
+            {locRows === null ? <div style={{ fontSize: '.75rem', color: 'var(--text-secondary)' }}>Loading…</div> : (
+              <div style={{ display: 'grid', gap: 6 }}>
+                {locRows.map((r, idx) => (
+                  <div key={r.id || `new-${idx}`} style={{ display: 'grid', gridTemplateColumns: '1fr 70px 30px', gap: 6 }}>
+                    <input type="text" value={r.tag} maxLength={80} placeholder="Untagged"
+                      onChange={e => setLocRows(rows => rows.map((x, i) => i === idx ? { ...x, tag: e.target.value } : x))}
+                      className="form-input" style={{ padding: '8px 10px', fontSize: '.82rem' }} />
+                    <input type="number" min="0" value={r.qty}
+                      onChange={e => setLocRows(rows => rows.map((x, i) => i === idx ? { ...x, qty: e.target.value } : x))}
+                      className="form-input" style={{ padding: '8px 8px', fontSize: '.82rem' }} />
+                    <button type="button" title="Remove this location" onClick={() => setLocRows(rows => rows.filter((_, i) => i !== idx))}
+                      style={{ border: '1px solid var(--border)', background: 'none', color: '#f87171', borderRadius: 8, cursor: 'pointer' }}>✕</button>
+                  </div>
+                ))}
+                <button type="button" onClick={() => setLocRows(rows => [...rows, { tag: getLastTag(), qty: '1' }])}
+                  style={{ justifySelf: 'start', padding: '6px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-hover)', color: 'var(--text-primary)', fontSize: '.75rem', fontWeight: 700, cursor: 'pointer' }}>
+                  + Add location
+                </button>
+              </div>
+            )}
+          </div>
 
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer', fontSize: '.82rem', color: 'var(--text-secondary)' }}>
             <input type="checkbox" checked={form.active} onChange={e => setForm(f => ({ ...f, active: e.target.checked }))} />
@@ -909,6 +977,7 @@ Mox Pearl,Beta,LP,1250.00,1,false`
           qty_available: qty,
           is_foil:       !!fin && fin !== 'NF',
           active:        true,
+          tag:           normalizeTag(row.tag),
           _set:          (row.set || '').toLowerCase(),
           _number:       row.number || '',
         })
@@ -925,6 +994,7 @@ Mox Pearl,Beta,LP,1250.00,1,false`
         qty_available: parseInt(row.qty_available, 10) || 1,
         is_foil:       row.is_foil === 'true' || row.is_foil === '1',
         active:        true,
+        tag:           normalizeTag(row.tag),
       })
     }
     setRows(parsed)
@@ -977,13 +1047,21 @@ Mox Pearl,Beta,LP,1250.00,1,false`
         }
         delete r._set; delete r._number
       }
-      // Insert in chunks with a uniform column set (PostgREST bulk insert requirement).
-      const full = out.map(r => ({ scryfall_id: null, img_url: null, ...r }))
-      for (let i = 0; i < full.length; i += 500) {
-        setProgress(`Saving… ${Math.min(i + 500, full.length)} / ${full.length}`)
-        const { error: insErr } = await supabase.from('store_listings').insert(full.slice(i, i + 500))
-        if (insErr) throw new Error(`${insErr.message} (after ${i} rows saved)`)
+      // One listing per card/printing/condition; each row's tag + qty becomes a location on it.
+      const byKey = new Map()
+      for (const r of out) {
+        const { qty_available, tag, ...rest } = r
+        const key = rest.scryfall_id
+          ? `${rest.scryfall_id}|${rest.is_foil}|${rest.condition}`
+          : `${(rest.name || '').toLowerCase()}|${(rest.set_name || '').toLowerCase()}|${rest.is_foil}|${rest.condition}`
+        let l = byKey.get(key)
+        if (!l) { l = { scryfall_id: null, img_url: null, ...rest, locations: [] }; byKey.set(key, l) }
+        const loc = l.locations.find(x => x.tag.toLowerCase() === (tag || '').toLowerCase())
+        if (loc) loc.qty += qty_available
+        else l.locations.push({ tag: tag || '', qty: qty_available })
       }
+      const full = [...byKey.values()]
+      await insertListingsWithStock(full, (done, total) => setProgress(`Saving… ${done} / ${total}`))
       setResult({ ok: true, count: full.length })
       setProgress(null)
       onSaved()
@@ -1003,7 +1081,7 @@ Mox Pearl,Beta,LP,1250.00,1,false`
           <button onClick={onClose} style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', fontSize: '1.1rem', cursor: 'pointer' }}>✕</button>
         </div>
         <div style={{ fontSize: '.72rem', color: 'var(--text-secondary)', marginBottom: 14 }}>
-          Paste a CSV with columns: <code style={{ color: 'var(--text-secondary)' }}>name</code>, <code style={{ color: 'var(--text-secondary)' }}>set_name</code>, <code style={{ color: 'var(--text-secondary)' }}>condition</code>, <code style={{ color: 'var(--text-secondary)' }}>price</code>, <code style={{ color: 'var(--text-secondary)' }}>qty_available</code>, <code style={{ color: 'var(--text-secondary)' }}>is_foil</code>. Only <code style={{ color: '#16a389' }}>name</code> and <code style={{ color: '#16a389' }}>price</code> are required.
+          Paste a CSV with columns: <code style={{ color: 'var(--text-secondary)' }}>name</code>, <code style={{ color: 'var(--text-secondary)' }}>set_name</code>, <code style={{ color: 'var(--text-secondary)' }}>condition</code>, <code style={{ color: 'var(--text-secondary)' }}>price</code>, <code style={{ color: 'var(--text-secondary)' }}>qty_available</code>, <code style={{ color: 'var(--text-secondary)' }}>is_foil</code>. Only <code style={{ color: '#16a389' }}>name</code> and <code style={{ color: '#16a389' }}>price</code> are required. Optional: <code style={{ color: 'var(--text-secondary)' }}>tag</code> (box / location, e.g. “Box 03”).
         </div>
 
         <div style={{ fontSize: '.72rem', color: 'var(--text-secondary)', marginBottom: 10 }}>
@@ -1124,30 +1202,26 @@ function RocaBatchModal({ onClose, onSaved }) {
     setSaving(true); setResult(null)
     try {
       const incoming = toListings(batch.items)
-      // Merge into existing listings of the same card/printing/condition instead of duplicating.
+      // Cards you already list get the new stock added to their tagged location instead of a duplicate listing.
       const existing = await fetchAllListings()
       const keyOf = (l) => `${l.scryfall_id}|${!!l.is_foil}|${l.condition || 'NM'}`
       const have = new Map(existing.filter(l => l.scryfall_id && (l.product_type || 'single') === 'single').map(l => [keyOf(l), l]))
-      const toInsert = [], toUpdate = []
+      const toInsert = [], stock = [], reactivate = []
       for (const l of incoming) {
         const ex = have.get(keyOf(l))
-        if (ex) toUpdate.push({ id: ex.id, qty: (ex.qty_available || 0) + l.qty_available, reactivate: !ex.active })
-        else toInsert.push(l)
+        if (ex) {
+          for (const loc of l.locations) stock.push({ listing_id: ex.id, tag: loc.tag, qty: loc.qty })
+          if (!ex.active) reactivate.push(ex.id)
+        } else toInsert.push(l)
       }
-      for (let i = 0; i < toInsert.length; i += 500) {
-        setProgress(`Adding new listings… ${Math.min(i + 500, toInsert.length)} / ${toInsert.length}`)
-        const { error: insErr } = await supabase.from('store_listings').insert(toInsert.slice(i, i + 500))
-        if (insErr) throw new Error(`${insErr.message} (after ${i} new listings saved)`)
-      }
-      for (let i = 0; i < toUpdate.length; i += 20) {
-        setProgress(`Updating existing listings… ${Math.min(i + 20, toUpdate.length)} / ${toUpdate.length}`)
-        const res = await Promise.all(toUpdate.slice(i, i + 20).map(u =>
-          supabase.from('store_listings').update({ qty_available: u.qty, ...(u.reactivate ? { active: true } : {}) }).eq('id', u.id)))
-        const bad = res.find(r => r.error)
-        if (bad) throw new Error(bad.error.message)
+      const created = await insertListingsWithStock(toInsert, (done, total) => setProgress(`Adding new listings… ${done} / ${total}`))
+      setProgress('Adding stock to existing listings…')
+      await addStockBulk(stock)
+      for (let i = 0; i < reactivate.length; i += 200) {
+        await supabase.from('store_listings').update({ active: true }).in('id', reactivate.slice(i, i + 200))
       }
       try { localStorage.setItem(sig, '1') } catch { /* ignore */ }
-      setResult({ ok: true, added: toInsert.length, merged: toUpdate.length })
+      setResult({ ok: true, added: created, merged: new Set(stock.map(s => s.listing_id)).size })
       setProgress('')
       onSaved?.()
     } catch (e) {
@@ -1192,6 +1266,17 @@ function RocaBatchModal({ onClose, onSaved }) {
               <strong>{batch.scans.toLocaleString()}</strong> scans → <strong>{batch.items.length.toLocaleString()}</strong> unique cards.<br />
               <span style={{ color: '#4ade80' }}>✓ {batch.resolved.toLocaleString()} matched</span> ({unitCount.toLocaleString()} cards total)
               {batch.unresolved > 0 && <> · <span style={{ color: '#fbbf24' }}>⚠ {batch.unresolved} couldn’t be matched</span></>}
+              {(() => {
+                const tags = [...new Set(batch.items.map(i => i.tag).filter(Boolean))].sort(tagCompare)
+                const untagged = batch.items.filter(i => !i.tag).reduce((n, i) => n + i.qty, 0)
+                return (
+                  <div style={{ marginTop: 4, fontSize: '.74rem', color: 'var(--text-secondary)' }}>
+                    {tags.length
+                      ? <>Tags: <strong style={{ color: 'var(--text-primary)' }}>{tags.slice(0, 8).join(', ')}{tags.length > 8 ? ` … +${tags.length - 8} more` : ''}</strong>{untagged > 0 && <> · <span style={{ color: '#fbbf24' }}>{untagged} cards have no tag</span></>}</>
+                      : <span style={{ color: '#fbbf24' }}>No Tag column found — everything will be added untagged.</span>}
+                  </div>
+                )
+              })()}
             </div>
             {batch.unresolved > 0 && (
               <div style={{ marginTop: 8, fontSize: '.74rem', color: 'var(--text-secondary)' }}>
@@ -1203,15 +1288,11 @@ function RocaBatchModal({ onClose, onSaved }) {
             <div style={{ display: 'grid', gap: 10, marginTop: 14 }}>
               <button disabled={saving || !batch.resolved} onClick={addToInventory} style={{ ...btn(true), opacity: saving || !batch.resolved ? 0.6 : 1 }}>
                 {saving ? (progress || 'Saving…') : 'Add to Mana Mint inventory'}
-                <div style={{ fontWeight: 500, fontSize: '.7rem', marginTop: 2 }}>New cards are added; cards you already list get their quantity increased.</div>
+                <div style={{ fontWeight: 500, fontSize: '.7rem', marginTop: 2 }}>New cards are added; cards you already list get stock added to their box tag.</div>
               </button>
               <button disabled={!batch.resolved} onClick={() => downloadText(toManaPoolCsv(batch.items), `manapool-batch-${stamp()}.csv`)} style={btn(false)}>
                 Download ManaPool CSV
-                <div style={{ fontWeight: 500, fontSize: '.7rem', marginTop: 2, color: 'var(--text-secondary)' }}>ManaBox format with Scryfall IDs — upload it in ManaPool’s inventory.</div>
-              </button>
-              <button disabled={!batch.resolved} onClick={() => downloadText(toManaMintCsv(batch.items), `manamint-batch-${stamp()}.csv`)} style={btn(false)}>
-                Download Mana Mint CSV
-                <div style={{ fontWeight: 500, fontSize: '.7rem', marginTop: 2, color: 'var(--text-secondary)' }}>Same columns as Bulk Import, if you’d rather upload it there.</div>
+                <div style={{ fontWeight: 500, fontSize: '.7rem', marginTop: 2, color: 'var(--text-secondary)' }}>ManaBox format with Scryfall IDs (boxes combined — ManaPool has no tags).</div>
               </button>
             </div>
           </>
@@ -1219,7 +1300,7 @@ function RocaBatchModal({ onClose, onSaved }) {
 
         {result && (
           <div style={{ marginTop: 12, padding: '10px 14px', borderRadius: 8, fontSize: '.78rem', background: result.ok ? 'rgba(74,222,128,.08)' : 'rgba(239,68,68,.08)', border: `1px solid ${result.ok ? 'rgba(74,222,128,.25)' : 'rgba(239,68,68,.25)'}`, color: result.ok ? '#4ade80' : '#fca5a5' }}>
-            {result.ok ? `✓ Added ${result.added} new listing${result.added !== 1 ? 's' : ''} and increased ${result.merged} existing one${result.merged !== 1 ? 's' : ''}.` : `Import failed: ${result.message}`}
+            {result.ok ? `✓ Added ${result.added} new listing${result.added !== 1 ? 's' : ''} and put stock into ${result.merged} existing one${result.merged !== 1 ? 's' : ''}.` : `Import failed: ${result.message}`}
           </div>
         )}
       </div>
@@ -1639,6 +1720,7 @@ function SyncFromManaPoolModal({ listings, onClose, onDone }) {
 
 function ListingsTab() {
   const [listings,     setListings]     = useState([])
+  const [locMap,       setLocMap]       = useState(() => new Map()) // listing_id → [{ id, tag, qty }]
   const [loading,      setLoading]      = useState(true)
   const [showCreate,   setShowCreate]   = useState(false)
   const [showBulk,     setShowBulk]     = useState(false)
@@ -1656,7 +1738,9 @@ function ListingsTab() {
 
   const fetchListings = useCallback(async () => {
     setLoading(true)
-    setListings(await fetchAllListings(false))
+    const [rows, locs] = await Promise.all([fetchAllListings(false), fetchLocationsByListing()])
+    setListings(rows)
+    setLocMap(locs)
     setLoading(false)
   }, [])
 
@@ -1686,14 +1770,18 @@ function ListingsTab() {
         const minPrice = Math.min(...group.map(l => parseFloat(l.price || 0)))
 
         // Update the keeper row
+        // Move every tagged location onto the keeper (a DB trigger re-sums its quantity)…
+        const dupeIds = group.slice(1).map(l => l.id)
+        const { error: movErr } = await supabase.rpc('merge_listing_locations', { keeper: keeper.id, dupes: dupeIds })
+        if (movErr) throw movErr
+
         const { error: updErr } = await supabase
           .from('store_listings')
-          .update({ qty_available: totalQty, price: minPrice, active: true })
+          .update({ price: minPrice, active: true })
           .eq('id', keeper.id)
         if (updErr) throw updErr
 
-        // Delete the duplicate rows
-        const dupeIds = group.slice(1).map(l => l.id)
+        // …then delete the duplicate rows
         const { error: delErr } = await supabase.from('store_listings').delete().in('id', dupeIds)
         if (delErr) throw delErr
 
@@ -1761,7 +1849,10 @@ function ListingsTab() {
   //  Filter + sort 
   const filtered = useMemo(() => {
     let out = listings
-    if (search) out = out.filter(l => l.name.toLowerCase().includes(search.toLowerCase()))
+    if (search) {
+      const q = search.toLowerCase()
+      out = out.filter(l => l.name.toLowerCase().includes(q) || (locMap.get(l.id) || []).some(x => (x.tag || '').toLowerCase().includes(q)))
+    }
     if (filterActive === 'live')   out = out.filter(l => l.active)
     if (filterActive === 'hidden') out = out.filter(l => !l.active)
     switch (sort) {
@@ -1774,13 +1865,13 @@ function ListingsTab() {
       default:           break // already ordered by created_at desc from DB
     }
     return out
-  }, [listings, search, sort, filterActive])
+  }, [listings, locMap, search, sort, filterActive])
 
   return (
     <div>
       <div style={{ display: 'flex', gap: 10, marginBottom: syncResult ? 10 : 16, flexWrap: 'wrap', alignItems: 'center' }}>
         <input
-          placeholder="Search listings…" value={search} onChange={e => setSearch(e.target.value)}
+          placeholder="Search name or tag…" value={search} onChange={e => setSearch(e.target.value)}
           className="form-input"
           style={{ flex: 1, minWidth: 160, padding: '8px 12px', fontSize: '.82rem' }}
         />
@@ -1943,6 +2034,15 @@ function ListingsTab() {
               <div style={{ flex: 1, minWidth: 140 }}>
                 <div style={{ fontWeight: 700, fontSize: '.85rem', color: 'var(--text-primary)' }}>{l.name} {l.is_foil && ''}</div>
                 <div style={{ fontSize: '.68rem', color: 'var(--text-secondary)' }}>{l.set_name} · {l.condition}</div>
+                {(locMap.get(l.id) || []).length > 0 && (
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
+                    {sortLocations(locMap.get(l.id)).map(loc => (
+                      <span key={loc.id} style={{ fontSize: '.62rem', fontWeight: 700, padding: '1px 7px', borderRadius: 6, background: loc.tag ? 'rgba(99,102,241,.15)' : 'rgba(251,191,36,.12)', color: loc.tag ? '#a5b4fc' : '#fbbf24' }}>
+                        {tagLabel(loc.tag)} ×{loc.qty}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
               <div style={{ fontWeight: 800, color: '#16a389', fontSize: '.88rem', flexShrink: 0 }}>${parseFloat(l.price).toFixed(2)}</div>
               <div style={{ fontSize: '.75rem', color: l.qty_available > 0 ? '#4ade80' : '#f87171', flexShrink: 0 }}>
