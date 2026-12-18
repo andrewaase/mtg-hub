@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { MANABOX_COLUMNS, CONDITION_TO_MANABOX, readBatchFile, normalizeBatch, resolveBatch, toListings, toManaPoolCsv, toUnresolvedCsv, downloadText } from '../lib/rocaBatch'
+import { MANABOX_COLUMNS, CONDITION_TO_MANABOX, readBatchFile, normalizeBatch, resolveBatch, toListings, toManaPoolCsv, toUnresolvedCsv, toReviewCsv, downloadText } from '../lib/rocaBatch'
 import { addStockBulk, insertListingsWithStock, fetchLocationsByListing } from '../lib/inventory'
 import { normalizeTag, tagCompare, tagLabel, sortLocations, getLastTag, setLastTag } from '../lib/tags'
 import { upsertStoreListing } from '../lib/db'
@@ -1278,6 +1278,12 @@ function RocaBatchModal({ onClose, onSaved }) {
                 )
               })()}
             </div>
+            {batch.approx > 0 && (
+              <div style={{ marginTop: 8, fontSize: '.74rem', color: 'var(--text-secondary)' }}>
+                <span style={{ color: '#fbbf24' }}>{batch.approx} matched by best guess</span> (promo / variant printings) — worth a quick look.{' '}
+                <button onClick={() => downloadText(toReviewCsv(batch.items), `review-${stamp()}.csv`)} style={{ background: 'none', border: 'none', color: '#93c5fd', cursor: 'pointer', textDecoration: 'underline', fontSize: '.74rem', padding: 0 }}>Download the list</button>
+              </div>
+            )}
             {batch.unresolved > 0 && (
               <div style={{ marginTop: 8, fontSize: '.74rem', color: 'var(--text-secondary)' }}>
                 Unmatched cards are left out of the outputs below.{' '}
