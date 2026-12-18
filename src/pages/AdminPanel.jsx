@@ -2243,7 +2243,8 @@ function ManaPoolOrdersTab() {
                               <span key={a.id} style={{ marginLeft: 6, fontSize: '.62rem', fontWeight: 700, padding: '1px 7px', borderRadius: 6, background: a.status === 'picked' ? 'rgba(74,222,128,.15)' : 'rgba(99,102,241,.15)', color: a.status === 'picked' ? '#4ade80' : '#a5b4fc' }}>{tagLabel(a.tag)} ×{a.qty}</span>
                             ))}
                           </span>
-                          <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem' }}>{(l.set_code || '').toUpperCase()} #{l.collector_number} · {l.condition_id}{l.finish_id && l.finish_id !== 'NF' ? ' · foil' : ''}{l.language_id && l.language_id !== 'EN' ? ` · ${l.language_id}` : ''}</span>
+                          {l.treatment && <span style={{ fontSize: '.62rem', fontWeight: 700, padding: '1px 7px', borderRadius: 8, background: 'rgba(167,139,250,.18)', color: '#c4b5fd' }}>{l.treatment}</span>}
+                          <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem' }}>{(l.set_code || '').toUpperCase()} #{l.collector_number} · {l.condition_id}{l.finish_id && l.finish_id !== 'NF' ? (l.finish_id === 'EF' ? ' · foil etched' : ' · foil') : ''}{l.language_id && l.language_id !== 'EN' ? ` · ${l.language_id}` : ''}</span>
                           <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem', minWidth: 48, textAlign: 'right' }}>{money(l.price_cents)}</span>
                         </div>
                       ))}
@@ -2308,9 +2309,12 @@ function PickSheetModal({ orders, items, allocs, onClose, onChanged, onPicked })
   }
 
   const row = (r, key, canFind) => (
-    <div key={key} style={{ display: 'flex', gap: 10, padding: '6px 0', borderBottom: '1px solid var(--bg-hover)', alignItems: 'baseline', fontSize: '.82rem', color: 'var(--text-primary)' }}>
+    <div key={key} style={{ display: 'flex', gap: 10, padding: '6px 4px', borderBottom: '1px solid var(--bg-hover)', alignItems: 'baseline', fontSize: '.82rem', color: 'var(--text-primary)', background: r.foil ? 'rgba(250,204,21,.07)' : 'none' }}>
       <strong style={{ minWidth: 30 }}>{r.qty}×</strong>
-      <span style={{ flex: 1 }}>{r.name} <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem' }}>{r.set} #{r.number} · {r.cond}{r.foil ? ' · FOIL' : ''}{r.lang && r.lang !== 'EN' ? ` · ${r.lang}` : ''}</span></span>
+      <span style={{ flex: 1, fontWeight: r.foil ? 800 : 400 }}>{r.name}
+        {r.treatment && <span style={{ marginLeft: 6, fontSize: '.64rem', fontWeight: 700, padding: '1px 7px', borderRadius: 8, background: 'rgba(167,139,250,.18)', color: '#c4b5fd' }}>{r.treatment}</span>}
+        {r.foil && <span style={{ marginLeft: 6, fontSize: '.64rem', fontWeight: 800, padding: '1px 7px', borderRadius: 8, background: 'rgba(250,204,21,.2)', color: '#facc15' }}>✦ {r.finish || 'FOIL'}</span>}
+        {' '}<span style={{ color: 'var(--text-secondary)', fontSize: '.7rem', fontWeight: 400 }}>{r.set} #{r.number} · {r.cond}{r.lang && r.lang !== 'EN' ? ` · ${r.lang}` : ''}</span></span>
       <span style={{ color: 'var(--text-secondary)', fontSize: '.68rem' }}>{r.orders.join(', ')}</span>
       {canFind && <button disabled={!!busy} onClick={() => cantFind(r)} style={{ border: '1px solid rgba(248,113,113,.4)', background: 'none', color: '#f87171', borderRadius: 6, padding: '2px 8px', fontSize: '.66rem', fontWeight: 700, cursor: 'pointer' }}>{busy === r.name ? '…' : 'Can’t find'}</button>}
     </div>

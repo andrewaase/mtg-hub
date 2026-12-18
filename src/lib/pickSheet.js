@@ -2,6 +2,8 @@
 import { tagCompare, tagLabel } from './tags'
 
 const foilOf = (it) => !!it.finish_id && it.finish_id !== 'NF'
+// NF = non-foil, FO = foil, EF = foil etched
+export const finishLabel = (it) => it.finish_id === 'EF' ? 'FOIL ETCHED' : (foilOf(it) ? 'FOIL' : '')
 
 // How many copies of a line still have to be found/shipped.
 export const needed = (it) => (it.quantity_to_ship ?? it.quantity ?? 0)
@@ -31,8 +33,8 @@ export function buildPickSheet(orders, itemsByOrder, allocs) {
   }
   for (const o of orders) {
     for (const it of itemsByOrder[o.id] || []) {
-      const card = { name: it.name, set: (it.set_code || '').toUpperCase(), number: it.collector_number, cond: it.condition_id, foil: foilOf(it), lang: it.language_id }
-      const cardKey = [it.scryfall_id || it.name, foilOf(it), it.condition_id].join('|')
+      const card = { name: it.name, set: (it.set_code || '').toUpperCase(), number: it.collector_number, cond: it.condition_id, foil: foilOf(it), finish: finishLabel(it), treatment: it.treatment || '', lang: it.language_id }
+      const cardKey = [it.scryfall_id || it.name, it.finish_id || 'NF', it.condition_id].join('|')
       let covered = 0
       for (const a of allocs.filter(a => a.order_item_id === it.id && (a.status === 'reserved' || a.status === 'picked'))) {
         covered += a.qty
@@ -56,12 +58,12 @@ export function buildPickSheet(orders, itemsByOrder, allocs) {
 }
 
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
-const cardLine = (r) => `${esc(r.name)} <span class="m">${esc(r.set)} #${esc(r.number)} · ${esc(r.cond || '')}${r.foil ? ' · FOIL' : ''}${r.lang && r.lang !== 'EN' ? ' · ' + esc(r.lang) : ''}</span>`
+const cardLine = (r) => `${esc(r.name)}${r.treatment ? ` <span class="t">${esc(r.treatment)}</span>` : ''}${r.foil ? ` <span class="f">✦ ${esc(r.finish || 'FOIL')}</span>` : ''} <span class="m">${esc(r.set)} #${esc(r.number)} · ${esc(r.cond || '')}${r.lang && r.lang !== 'EN' ? ' · ' + esc(r.lang) : ''}</span>`
 
 // Printable HTML (opened in a new window and printed).
 export function pickSheetHtml(sheet, orders) {
   const section = (title, rows) => `<h2>${esc(title)} <span class="m">(${rows.reduce((n, r) => n + r.qty, 0)})</span></h2>
-    <table>${rows.map(r => `<tr><td class="b">☐</td><td class="q">${r.qty}×</td><td>${cardLine(r)}</td><td class="o">${esc(r.orders.join(', '))}</td></tr>`).join('')}</table>`
+    <table>${rows.map(r => `<tr class="${r.foil ? 'foil' : ''}"><td class="b">☐</td><td class="q">${r.qty}×</td><td>${cardLine(r)}</td><td class="o">${esc(r.orders.join(', '))}</td></tr>`).join('')}</table>`
   const body = [
     sheet.shortRows.length ? section('⚠ Not in tracked stock — find these manually', sheet.shortRows) : '',
     ...sheet.groups.map(g => section(g.label, g.rows)),
@@ -71,7 +73,7 @@ export function pickSheetHtml(sheet, orders) {
     h1{font-size:18px;margin:0 0 4px} h2{font-size:15px;margin:18px 0 4px;padding:4px 8px;background:#eee;border-radius:4px;break-after:avoid}
     table{width:100%;border-collapse:collapse} td{padding:4px 6px;border-bottom:1px solid #ddd;vertical-align:top}
     .b{width:20px;font-size:16px} .q{width:34px;font-weight:700} .m{color:#666;font-size:11px;font-weight:400} .o{text-align:right;color:#555;font-size:11px;width:30%}
-    tr{break-inside:avoid}
+    tr{break-inside:avoid} tr.foil td{font-weight:800;background:#fff7d6} .t{font-size:11px;font-weight:700;color:#5b21b6;background:#ede9fe;padding:1px 6px;border-radius:8px} .f{font-size:11px;font-weight:800;color:#92400e;background:#fde68a;padding:1px 6px;border-radius:8px}
   </style></head><body><h1>Pick sheet — ${orders.length} order${orders.length === 1 ? '' : 's'}, ${sheet.totals.picks + sheet.totals.short} cards</h1>
     <div class="m">${new Date().toLocaleString()}</div>${body}</body></html>`
 }
