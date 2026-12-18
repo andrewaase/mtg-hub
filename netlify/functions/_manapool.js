@@ -1,0 +1,97 @@
+// netlify/functions/_manapool.js
+// Shared ManaPool order helpers (underscore prefix = not exposed as an endpoint).
+
+const MP_BASE = 'https://manapool.com/api/v1'
+
+const mpHeaders = () => ({
+  'X-ManaPool-Email':        process.env.MANAPOOL_API_EMAIL,
+  'X-ManaPool-Access-Token': process.env.MANAPOOL_API_TOKEN,
+  'Accept':                  'application/json',
+})
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms))
+
+// fetch against the ManaPool API; honours 429 Retry-After a couple of times.
+async function mpFetch(path, opts = {}) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(`${MP_BASE}${path}`, { ...opts, headers: { ...mpHeaders(), ...(opts.headers || {}) } })
+    if (res.status !== 429) return res
+    const wait = Math.min(parseInt(res.headers.get('retry-after') || '2', 10) || 2, 8)
+    await sleep(wait * 1000)
+  }
+  throw new Error('ManaPool rate limit — try again in a minute')
+}
+
+// Full order (buyer address, payment, items) straight from ManaPool.
+async function fetchOrder(id) {
+  const res = await mpFetch(`/seller/orders/${encodeURIComponent(id)}`)
+  if (!res.ok) throw new Error(`ManaPool order ${id}: HTTP ${res.status}`)
+  const json = await res.json()
+  return json.order || json
+}
+
+const pick = (o, ...keys) => { for (const k of keys) if (o && o[k] != null) return o[k]; return null }
+
+// Turn a ManaPool order into our two row shapes. Field names beyond the documented ones are
+// read defensively; the whole order is also kept in `raw` so nothing is lost.
+function orderToRows(order, { needsShipping = null, isTest = false } = {}) {
+  const items = (order.items || []).map((it, idx) => {
+    const s = it.product?.single || {}
+    return {
+      order_id:           order.id,
+      idx,
+      scryfall_id:        s.scryfall_id || null,
+      name:               s.name || it.product?.name || null,
+      set_code:           s.set || null,
+      collector_number:   s.number != null ? String(s.number) : null,
+      language_id:        s.language_id || null,
+      condition_id:       s.condition_id || null,
+      finish_id:          s.finish_id || null,
+      quantity:           it.quantity ?? 1,
+      quantity_to_ship:   it.quantity_to_ship ?? null,
+      quantity_sold_out:  it.quantity_sold_out ?? null,
+      price_cents:        it.price_cents ?? null,
+      custom_external_id: it.custom_external_id || null,
+    }
+  })
+
+  const shipTo = pick(order, 'shipping_address', 'ship_to', 'address', 'buyer_address') || order.buyer?.address || null
+  const buyerName = (shipTo && (shipTo.name || shipTo.full_name)) || order.buyer?.name || order.buyer_name || null
+  const toShip = items.reduce((n, i) => n + (i.quantity_to_ship ?? i.quantity ?? 0), 0)
+  const status = order.latest_fulfillment_status || null
+
+  const row = {
+    id:                 order.id,
+    label:              order.label || null,
+    created_at_mp:      order.created_at || null,
+    needs_shipping:     needsShipping != null ? needsShipping : toShip > 0 && !/ship|deliver/i.test(status || ''),
+    fulfillment_status: status,
+    shipping_method:    order.shipping_method || null,
+    buyer_name:         buyerName,
+    ship_to:            shipTo,
+    payment:            order.payment || null,
+    total_cents:        order.total_cents ?? order.payment?.total ?? order.payment?.total_cents ?? null,
+    is_test:            isTest,
+    raw:                order,
+    updated_at:         new Date().toISOString(),
+  }
+  return { row, items }
+}
+
+// Save (insert or update) one order and its lines.
+async function saveOrder(SUPABASE_URL, SERVICE_KEY, order, opts) {
+  const { row, items } = orderToRows(order, opts)
+  const h = { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json' }
+  const up = (table, rows, conflict) => fetch(`${SUPABASE_URL}/rest/v1/${table}?on_conflict=${conflict}`, {
+    method: 'POST', headers: { ...h, Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(rows),
+  })
+  const r1 = await up('manapool_orders', [row], 'id')
+  if (!r1.ok) throw new Error(`save order: ${r1.status} ${await r1.text()}`)
+  if (items.length) {
+    const r2 = await up('manapool_order_items', items, 'order_id,idx')
+    if (!r2.ok) throw new Error(`save items: ${r2.status} ${await r2.text()}`)
+  }
+  return { row, items }
+}
+
+module.exports = { MP_BASE, mpFetch, fetchOrder, orderToRows, saveOrder, sleep }

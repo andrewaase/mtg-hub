@@ -2083,6 +2083,160 @@ function ListingsTab() {
   )
 }
 
+//  ManaPool orders tab (live) 
+
+function ManaPoolOrdersTab() {
+  const [orders,   setOrders]   = useState([])
+  const [items,    setItems]    = useState({})      // order_id → [lines]
+  const [loading,  setLoading]  = useState(true)
+  const [filter,   setFilter]   = useState('ship')  // ship | all
+  const [expanded, setExpanded] = useState(null)
+  const [busy,     setBusy]     = useState(null)    // 'refresh' | 'register' | 'test'
+  const [msg,      setMsg]      = useState(null)    // { ok, text }
+  const [hook,     setHook]     = useState(null)    // { registered, registered_at }
+  const [flash,    setFlash]    = useState(() => new Set()) // ids that just arrived
+
+  const callAdmin = useCallback(async (action) => {
+    const { data: { session } } = await supabase.auth.getSession()
+    const res = await fetch('/.netlify/functions/manapool-orders-admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token || ''}` },
+      body: JSON.stringify({ action }),
+    })
+    const json = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`)
+    return json
+  }, [])
+
+  const load = useCallback(async () => {
+    const [{ data: o }, { data: it }] = await Promise.all([
+      supabase.from('manapool_orders').select('*').order('created_at_mp', { ascending: false, nullsFirst: false }).limit(300),
+      supabase.from('manapool_order_items').select('*').order('idx'),
+    ])
+    const by = {}
+    for (const r of it || []) (by[r.order_id] ||= []).push(r)
+    setOrders(o || []); setItems(by); setLoading(false)
+  }, [])
+
+  useEffect(() => {
+    load()
+    callAdmin('status').then(setHook).catch(() => setHook({ registered: false, error: true }))
+    // Live: any new / changed order refreshes the list without a click.
+    const ch = supabase.channel('manapool-orders-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'manapool_orders' }, (p) => {
+        const id = p.new?.id
+        if (id && p.eventType === 'INSERT') {
+          setFlash(f => new Set(f).add(id))
+          setTimeout(() => setFlash(f => { const n = new Set(f); n.delete(id); return n }), 8000)
+        }
+        load()
+      })
+      .subscribe()
+    return () => { supabase.removeChannel(ch) }
+  }, [load, callAdmin])
+
+  const run = async (action, doneText) => {
+    setBusy(action); setMsg(null)
+    try {
+      const r = await callAdmin(action)
+      setMsg({ ok: true, text: doneText(r) })
+      if (action === 'register') setHook(await callAdmin('status'))
+      await load()
+    } catch (e) { setMsg({ ok: false, text: e.message }) }
+    finally { setBusy(null) }
+  }
+
+  const money = (c) => c == null ? '—' : `$${(c / 100).toFixed(2)}`
+  const when  = (t) => t ? new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—'
+  const shown = orders.filter(o => filter === 'all' ? true : (o.needs_shipping && !o.is_test))
+  const btn = (primary) => ({ padding: '8px 14px', borderRadius: 8, border: primary ? 'none' : '1px solid var(--border)', background: primary ? 'var(--accent, #16a389)' : 'var(--bg-hover)', color: primary ? '#fff' : 'var(--text-primary)', fontSize: '.78rem', fontWeight: 700, cursor: 'pointer' })
+
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12 }}>
+        <button style={btn(true)} disabled={!!busy} onClick={() => run('refresh', r => `Checked ManaPool: ${r.found} order(s) need shipping${r.failed ? `, ${r.failed} failed to load` : ''}${r.cleared ? `, ${r.cleared} no longer need shipping` : ''}.`)}>
+          {busy === 'refresh' ? 'Refreshing…' : '↻ Refresh from ManaPool'}
+        </button>
+        {[['ship', 'Needs shipping'], ['all', 'All']].map(([k, label]) => (
+          <button key={k} onClick={() => setFilter(k)} style={{ ...btn(false), background: filter === k ? 'rgba(30,196,166,.18)' : 'var(--bg-hover)', color: filter === k ? '#16a389' : 'var(--text-secondary)' }}>{label}</button>
+        ))}
+        <span style={{ marginLeft: 'auto', fontSize: '.72rem', color: hook?.registered ? '#4ade80' : '#fbbf24' }}>
+          {hook == null ? '' : hook.registered ? '● Live — ManaPool will push new orders here' : '○ Live updates not connected yet'}
+        </span>
+      </div>
+
+      {hook && !hook.registered && (
+        <div style={{ padding: '12px 14px', borderRadius: 10, background: 'rgba(251,191,36,.08)', border: '1px solid rgba(251,191,36,.3)', fontSize: '.8rem', lineHeight: 1.55, marginBottom: 12 }}>
+          {hook.error
+            ? <>Couldn’t read the webhook status — make sure <code>supabase/003_manapool_orders.sql</code> has been run in Supabase, then reload.</>
+            : <>New orders only arrive automatically once ManaPool knows where to send them. One click, one time:{' '}</>}
+          {!hook.error && <button style={{ ...btn(true), marginLeft: 6 }} disabled={!!busy} onClick={() => run('register', () => 'Connected. ManaPool will now send every new order here.')}>
+            {busy === 'register' ? 'Connecting…' : 'Connect ManaPool orders'}
+          </button>}
+        </div>
+      )}
+      {hook?.registered && (
+        <div style={{ marginBottom: 12, fontSize: '.72rem', color: 'var(--text-secondary)' }}>
+          Connected {hook.registered_at ? when(hook.registered_at) : ''}.{' '}
+          <button onClick={() => run('test', () => 'Test sent — a sample order should appear below (under “All”).')} disabled={!!busy} style={{ background: 'none', border: 'none', color: '#93c5fd', cursor: 'pointer', textDecoration: 'underline', fontSize: '.72rem', padding: 0 }}>{busy === 'test' ? 'Sending…' : 'Send a test order'}</button>
+          {' · '}
+          <button onClick={() => run('register', () => 'Reconnected.')} disabled={!!busy} style={{ background: 'none', border: 'none', color: '#93c5fd', cursor: 'pointer', textDecoration: 'underline', fontSize: '.72rem', padding: 0 }}>Reconnect</button>
+        </div>
+      )}
+      {msg && <div style={{ marginBottom: 12, fontSize: '.8rem', color: msg.ok ? '#4ade80' : '#f87171' }}>{msg.ok ? '✓ ' : '✕ '}{msg.text}</div>}
+
+      {loading ? <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 40 }}>Loading…</div>
+        : shown.length === 0 ? (
+          <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 40 }}>
+            {filter === 'ship' ? 'No ManaPool orders waiting to ship.' : 'No ManaPool orders yet.'}<br />
+            <span style={{ fontSize: '.75rem' }}>Press “Refresh from ManaPool” to pull any that are already open.</span>
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gap: 8 }}>
+            {shown.map(o => {
+              const lines = items[o.id] || []
+              const units = lines.reduce((n, l) => n + (l.quantity || 0), 0)
+              const open = expanded === o.id
+              return (
+                <div key={o.id} style={{ background: 'var(--bg-card)', border: `1px solid ${flash.has(o.id) ? '#16a389' : 'var(--bg-hover)'}`, borderRadius: 10, overflow: 'hidden', transition: 'border-color .4s' }}>
+                  <div onClick={() => setExpanded(open ? null : o.id)} style={{ padding: '10px 14px', display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', cursor: 'pointer' }}>
+                    <div style={{ minWidth: 110 }}>
+                      <div style={{ fontWeight: 800, fontSize: '.85rem', color: 'var(--text-primary)' }}>{o.label || o.id.slice(0, 8)}{o.is_test && <span style={{ marginLeft: 6, fontSize: '.6rem', padding: '1px 6px', borderRadius: 6, background: 'rgba(147,197,253,.15)', color: '#93c5fd' }}>TEST</span>}</div>
+                      <div style={{ fontSize: '.68rem', color: 'var(--text-secondary)' }}>{when(o.created_at_mp || o.received_at)}</div>
+                    </div>
+                    <div style={{ flex: 1, minWidth: 120, fontSize: '.8rem', color: 'var(--text-primary)' }}>{o.buyer_name || '—'}</div>
+                    <div style={{ fontSize: '.75rem', color: 'var(--text-secondary)' }}>{units} card{units === 1 ? '' : 's'}</div>
+                    <div style={{ fontWeight: 800, color: '#16a389', fontSize: '.85rem' }}>{money(o.total_cents)}</div>
+                    <span style={{ fontSize: '.65rem', fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: o.needs_shipping ? 'rgba(234,179,8,.15)' : 'rgba(74,222,128,.15)', color: o.needs_shipping ? '#facc15' : '#4ade80' }}>
+                      {o.needs_shipping ? 'Needs shipping' : (o.fulfillment_status || 'Done')}
+                    </span>
+                  </div>
+                  {open && (
+                    <div style={{ padding: '4px 14px 12px', borderTop: '1px solid var(--bg-hover)' }}>
+                      {lines.map(l => (
+                        <div key={l.id} style={{ display: 'flex', gap: 10, padding: '5px 0', fontSize: '.78rem', color: 'var(--text-primary)', alignItems: 'baseline' }}>
+                          <strong style={{ minWidth: 28 }}>{l.quantity}×</strong>
+                          <span style={{ flex: 1 }}>{l.name}</span>
+                          <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem' }}>{(l.set_code || '').toUpperCase()} #{l.collector_number} · {l.condition_id}{l.finish_id && l.finish_id !== 'NF' ? ' · foil' : ''}{l.language_id && l.language_id !== 'EN' ? ` · ${l.language_id}` : ''}</span>
+                          <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem', minWidth: 48, textAlign: 'right' }}>{money(l.price_cents)}</span>
+                        </div>
+                      ))}
+                      {o.ship_to && (
+                        <div style={{ marginTop: 8, fontSize: '.72rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                          Ship to: {Object.values(o.ship_to).filter(v => typeof v === 'string' && v).join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+    </div>
+  )
+}
+
 //  Orders tab 
 
 const STATUS_COLORS = {
@@ -3371,6 +3525,7 @@ const TABS = [
   { id: 'overview',  label: ' Overview'  },
   { id: 'listings',  label: ' Listings'  },
   { id: 'orders',    label: ' Orders'    },
+  { id: 'mporders',  label: ' ManaPool'  },
   { id: 'meta',      label: ' Meta'      },
   { id: 'sealedev',  label: ' Sealed EV' },
   { id: 'deals',     label: ' Deals'     },
@@ -4238,6 +4393,7 @@ export default function AdminPanel({ user, isAdmin }) {
 
       {/*  Orders tab  */}
       {tab === 'orders' && <OrdersTab />}
+      {tab === 'mporders' && <ManaPoolOrdersTab />}
 
       {/*  Meta tab  */}
       {tab === 'meta' && <MetaTab />}
