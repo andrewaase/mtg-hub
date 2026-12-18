@@ -91,7 +91,23 @@ async function saveOrder(SUPABASE_URL, SERVICE_KEY, order, opts) {
     const r2 = await up('manapool_order_items', items, 'order_id,idx')
     if (!r2.ok) throw new Error(`save items: ${r2.status} ${await r2.text()}`)
   }
+  // Reserve stock for the order (lowest box first). Never blocks saving: if the allocation SQL
+  // hasn't been installed yet the order is still stored and can be allocated later.
+  if (!row.is_test) {
+    try {
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/allocate_order_items`, { method: 'POST', headers: h, body: JSON.stringify({ p_order_id: row.id }) })
+      if (!r.ok) console.error('[allocate]', row.id, r.status, (await r.text()).slice(0, 200))
+    } catch (e) { console.error('[allocate]', row.id, e.message) }
+  }
   return { row, items }
 }
 
-module.exports = { MP_BASE, mpFetch, fetchOrder, orderToRows, saveOrder, sleep }
+async function releaseOrder(SUPABASE_URL, SERVICE_KEY, orderId) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/release_order`, {
+    method: 'POST', headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ p_order_id: orderId }),
+  })
+  if (!r.ok) console.error('[release]', orderId, r.status, (await r.text()).slice(0, 200))
+}
+
+module.exports = { MP_BASE, mpFetch, fetchOrder, orderToRows, saveOrder, releaseOrder, sleep }

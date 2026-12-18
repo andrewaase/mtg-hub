@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import { MANABOX_COLUMNS, CONDITION_TO_MANABOX, readBatchFile, normalizeBatch, resolveBatch, toListings, toManaPoolCsv, toUnresolvedCsv, toReviewCsv, downloadText } from '../lib/rocaBatch'
 import { addStockBulk, insertListingsWithStock, fetchLocationsByListing } from '../lib/inventory'
+import { buildPickSheet, orderCoverage, pickSheetHtml } from '../lib/pickSheet'
 import { normalizeTag, tagCompare, tagLabel, sortLocations, getLastTag, setLastTag } from '../lib/tags'
 import { upsertStoreListing } from '../lib/db'
 import { parseArenaDecklist } from '../lib/deckUtils'
@@ -2088,6 +2089,9 @@ function ListingsTab() {
 function ManaPoolOrdersTab() {
   const [orders,   setOrders]   = useState([])
   const [items,    setItems]    = useState({})      // order_id → [lines]
+  const [allocs,   setAllocs]   = useState([])      // reservations (which box each copy comes from)
+  const [selected, setSelected] = useState(() => new Set())
+  const [sheetOpen,setSheetOpen]= useState(false)
   const [loading,  setLoading]  = useState(true)
   const [filter,   setFilter]   = useState('ship')  // ship | all
   const [expanded, setExpanded] = useState(null)
@@ -2109,13 +2113,14 @@ function ManaPoolOrdersTab() {
   }, [])
 
   const load = useCallback(async () => {
-    const [{ data: o }, { data: it }] = await Promise.all([
+    const [{ data: o }, { data: it }, { data: al }] = await Promise.all([
       supabase.from('manapool_orders').select('*').order('created_at_mp', { ascending: false, nullsFirst: false }).limit(300),
       supabase.from('manapool_order_items').select('*').order('idx'),
+      supabase.from('manapool_order_allocations').select('*').in('status', ['reserved', 'picked']),
     ])
     const by = {}
     for (const r of it || []) (by[r.order_id] ||= []).push(r)
-    setOrders(o || []); setItems(by); setLoading(false)
+    setOrders(o || []); setItems(by); setAllocs(al || []); setLoading(false)
   }, [])
 
   useEffect(() => {
@@ -2131,6 +2136,7 @@ function ManaPoolOrdersTab() {
         }
         load()
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'manapool_order_allocations' }, () => load())
       .subscribe()
     return () => { supabase.removeChannel(ch) }
   }, [load, callAdmin])
@@ -2160,6 +2166,12 @@ function ManaPoolOrdersTab() {
         {[['ship', 'Needs shipping'], ['all', 'All']].map(([k, label]) => (
           <button key={k} onClick={() => setFilter(k)} style={{ ...btn(false), background: filter === k ? 'rgba(30,196,166,.18)' : 'var(--bg-hover)', color: filter === k ? '#16a389' : 'var(--text-secondary)' }}>{label}</button>
         ))}
+        <button style={btn(false)} onClick={() => setSelected(selected.size ? new Set() : new Set(shown.filter(o => !o.picked_at).map(o => o.id)))}>
+          {selected.size ? 'Clear selection' : 'Select all to pick'}
+        </button>
+        <button style={{ ...btn(true), opacity: selected.size ? 1 : .5 }} disabled={!selected.size} onClick={() => setSheetOpen(true)}>
+          🧾 Pick sheet ({selected.size})
+        </button>
         <span style={{ marginLeft: 'auto', fontSize: '.72rem', color: hook?.registered ? '#4ade80' : '#fbbf24' }}>
           {hook == null ? '' : hook.registered ? '● Live — ManaPool will push new orders here' : '○ Live updates not connected yet'}
         </span>
@@ -2200,6 +2212,8 @@ function ManaPoolOrdersTab() {
               return (
                 <div key={o.id} style={{ background: 'var(--bg-card)', border: `1px solid ${flash.has(o.id) ? '#16a389' : 'var(--bg-hover)'}`, borderRadius: 10, overflow: 'hidden', transition: 'border-color .4s' }}>
                   <div onClick={() => setExpanded(open ? null : o.id)} style={{ padding: '10px 14px', display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', cursor: 'pointer' }}>
+                    {!o.is_test && <input type="checkbox" checked={selected.has(o.id)} onClick={e => e.stopPropagation()}
+                      onChange={e => setSelected(prev => { const n = new Set(prev); e.target.checked ? n.add(o.id) : n.delete(o.id); return n })} />}
                     <div style={{ minWidth: 110 }}>
                       <div style={{ fontWeight: 800, fontSize: '.85rem', color: 'var(--text-primary)' }}>{o.label || o.id.slice(0, 8)}{o.is_test && <span style={{ marginLeft: 6, fontSize: '.6rem', padding: '1px 6px', borderRadius: 6, background: 'rgba(147,197,253,.15)', color: '#93c5fd' }}>TEST</span>}</div>
                       <div style={{ fontSize: '.68rem', color: 'var(--text-secondary)' }}>{when(o.created_at_mp || o.received_at)}</div>
@@ -2207,6 +2221,14 @@ function ManaPoolOrdersTab() {
                     <div style={{ flex: 1, minWidth: 120, fontSize: '.8rem', color: 'var(--text-primary)' }}>{o.buyer_name || '—'}</div>
                     <div style={{ fontSize: '.75rem', color: 'var(--text-secondary)' }}>{units} card{units === 1 ? '' : 's'}</div>
                     <div style={{ fontWeight: 800, color: '#16a389', fontSize: '.85rem' }}>{money(o.total_cents)}</div>
+                    {(() => {
+                      if (o.is_test) return null
+                      if (o.picked_at) return <span style={{ fontSize: '.65rem', fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: 'rgba(74,222,128,.15)', color: '#4ade80' }}>Picked ✓</span>
+                      const cov = orderCoverage(lines, allocs)
+                      return cov.short > 0
+                        ? <span title="No box has a free copy of these — check the pick sheet" style={{ fontSize: '.65rem', fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: 'rgba(248,113,113,.15)', color: '#f87171' }}>⚠ {cov.short} not in stock</span>
+                        : <span style={{ fontSize: '.65rem', fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: 'rgba(99,102,241,.15)', color: '#a5b4fc' }}>Reserved</span>
+                    })()}
                     <span style={{ fontSize: '.65rem', fontWeight: 700, padding: '2px 8px', borderRadius: 6, background: o.needs_shipping ? 'rgba(234,179,8,.15)' : 'rgba(74,222,128,.15)', color: o.needs_shipping ? '#facc15' : '#4ade80' }}>
                       {o.needs_shipping ? 'Needs shipping' : (o.fulfillment_status || 'Done')}
                     </span>
@@ -2216,7 +2238,11 @@ function ManaPoolOrdersTab() {
                       {lines.map(l => (
                         <div key={l.id} style={{ display: 'flex', gap: 10, padding: '5px 0', fontSize: '.78rem', color: 'var(--text-primary)', alignItems: 'baseline' }}>
                           <strong style={{ minWidth: 28 }}>{l.quantity}×</strong>
-                          <span style={{ flex: 1 }}>{l.name}</span>
+                          <span style={{ flex: 1 }}>{l.name}
+                            {allocs.filter(a => a.order_item_id === l.id).map(a => (
+                              <span key={a.id} style={{ marginLeft: 6, fontSize: '.62rem', fontWeight: 700, padding: '1px 7px', borderRadius: 6, background: a.status === 'picked' ? 'rgba(74,222,128,.15)' : 'rgba(99,102,241,.15)', color: a.status === 'picked' ? '#4ade80' : '#a5b4fc' }}>{tagLabel(a.tag)} ×{a.qty}</span>
+                            ))}
+                          </span>
                           <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem' }}>{(l.set_code || '').toUpperCase()} #{l.collector_number} · {l.condition_id}{l.finish_id && l.finish_id !== 'NF' ? ' · foil' : ''}{l.language_id && l.language_id !== 'EN' ? ` · ${l.language_id}` : ''}</span>
                           <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem', minWidth: 48, textAlign: 'right' }}>{money(l.price_cents)}</span>
                         </div>
@@ -2233,6 +2259,95 @@ function ManaPoolOrdersTab() {
             })}
           </div>
         )}
+
+      {sheetOpen && (
+        <PickSheetModal
+          orders={orders.filter(o => selected.has(o.id))}
+          items={items} allocs={allocs}
+          onClose={() => setSheetOpen(false)}
+          onChanged={async () => { await load() }}
+          onPicked={async () => { setSelected(new Set()); setSheetOpen(false); await load() }}
+        />
+      )}
+    </div>
+  )
+}
+
+//  Pick sheet (cards to pull, grouped by box) 
+
+function PickSheetModal({ orders, items, allocs, onClose, onChanged, onPicked }) {
+  const [busy, setBusy] = useState(null)
+  const [err,  setErr]  = useState(null)
+  const sheet = useMemo(() => buildPickSheet(orders, items, allocs), [orders, items, allocs])
+
+  const print = () => {
+    const w = window.open('', '_blank')
+    if (!w) { setErr('Your browser blocked the print window — allow pop-ups for this site.'); return }
+    w.document.write(pickSheetHtml(sheet, orders)); w.document.close(); w.focus(); setTimeout(() => w.print(), 250)
+  }
+  const cantFind = async (row) => {
+    if (!window.confirm(`Can't find ${row.qty}× ${row.name} in ${row.tag ? `“${row.tag}”` : 'untagged'}?\n\nThose copies are removed from stock and the order is re-assigned to the next box that has one.`)) return
+    setBusy(row.name); setErr(null)
+    try {
+      for (const id of row.allocIds) {
+        const { error } = await supabase.rpc('report_missing', { p_alloc_id: id })
+        if (error) throw new Error(error.message)
+      }
+      await onChanged()
+    } catch (e) { setErr(e.message) } finally { setBusy(null) }
+  }
+  const markPicked = async () => {
+    const short = sheet.totals.short
+    if (!window.confirm(`Mark these ${orders.length} order(s) as picked?\n\nThe ${sheet.totals.picks} reserved card(s) are removed from their boxes.${short ? `\n\n${short} card(s) weren’t in tracked stock — nothing is removed for those.` : ''}`)) return
+    setBusy('picked'); setErr(null)
+    try {
+      const { error } = await supabase.rpc('confirm_picked', { p_order_ids: orders.map(o => o.id) })
+      if (error) throw new Error(error.message)
+      await onPicked()
+    } catch (e) { setErr(e.message); setBusy(null) }
+  }
+
+  const row = (r, key, canFind) => (
+    <div key={key} style={{ display: 'flex', gap: 10, padding: '6px 0', borderBottom: '1px solid var(--bg-hover)', alignItems: 'baseline', fontSize: '.82rem', color: 'var(--text-primary)' }}>
+      <strong style={{ minWidth: 30 }}>{r.qty}×</strong>
+      <span style={{ flex: 1 }}>{r.name} <span style={{ color: 'var(--text-secondary)', fontSize: '.7rem' }}>{r.set} #{r.number} · {r.cond}{r.foil ? ' · FOIL' : ''}{r.lang && r.lang !== 'EN' ? ` · ${r.lang}` : ''}</span></span>
+      <span style={{ color: 'var(--text-secondary)', fontSize: '.68rem' }}>{r.orders.join(', ')}</span>
+      {canFind && <button disabled={!!busy} onClick={() => cantFind(r)} style={{ border: '1px solid rgba(248,113,113,.4)', background: 'none', color: '#f87171', borderRadius: 6, padding: '2px 8px', fontSize: '.66rem', fontWeight: 700, cursor: 'pointer' }}>{busy === r.name ? '…' : 'Can’t find'}</button>}
+    </div>
+  )
+
+  return (
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.6)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+      <div onClick={e => e.stopPropagation()} style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 14, width: 'min(760px, 100%)', maxHeight: '90vh', overflow: 'auto', padding: 18 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+          <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-primary)' }}>Pick sheet — {orders.length} order{orders.length === 1 ? '' : 's'} · {sheet.totals.picks + sheet.totals.short} cards</h3>
+          <button onClick={onClose} style={{ marginLeft: 'auto', background: 'none', border: 'none', color: 'var(--text-secondary)', fontSize: '1.1rem', cursor: 'pointer' }}>✕</button>
+        </div>
+
+        {sheet.shortRows.length > 0 && (
+          <div style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 10, background: 'rgba(248,113,113,.08)', border: '1px solid rgba(248,113,113,.3)' }}>
+            <div style={{ fontWeight: 800, fontSize: '.8rem', color: '#f87171' }}>⚠ Not in tracked stock — find these manually ({sheet.totals.short})</div>
+            {sheet.shortRows.map((r, i) => row(r, `s${i}`, false))}
+          </div>
+        )}
+        {sheet.groups.map(g => (
+          <div key={g.tag || '_'} style={{ marginBottom: 12 }}>
+            <div style={{ fontWeight: 800, fontSize: '.85rem', color: '#a5b4fc', background: 'rgba(99,102,241,.1)', padding: '4px 10px', borderRadius: 8 }}>
+              {g.label} <span style={{ fontWeight: 600, opacity: .7 }}>· {g.rows.reduce((n, r) => n + r.qty, 0)}</span>
+            </div>
+            {g.rows.map((r, i) => row(r, `${g.tag}-${i}`, true))}
+          </div>
+        ))}
+        {!sheet.groups.length && !sheet.shortRows.length && <div style={{ color: 'var(--text-secondary)', padding: 16, textAlign: 'center' }}>Nothing left to pick for these orders.</div>}
+
+        {err && <div style={{ color: '#f87171', fontSize: '.8rem', margin: '8px 0' }}>✕ {err}</div>}
+        <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+          <button onClick={print} style={{ padding: '9px 16px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-hover)', color: 'var(--text-primary)', fontWeight: 700, cursor: 'pointer', fontSize: '.8rem' }}>🖨 Print</button>
+          <button disabled={!!busy || !orders.length} onClick={markPicked} style={{ padding: '9px 16px', borderRadius: 8, border: 'none', background: '#16a389', color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: '.8rem', opacity: busy ? .6 : 1 }}>
+            {busy === 'picked' ? 'Saving…' : '✓ Mark all picked'}
+          </button>
+        </div>
+      </div>
     </div>
   )
 }

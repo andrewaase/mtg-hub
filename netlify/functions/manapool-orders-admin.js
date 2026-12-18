@@ -8,7 +8,7 @@
 const crypto = require('crypto')
 const { corsHeaders } = require('./_cors')
 const { verifyAdmin } = require('./_admin')
-const { mpFetch, fetchOrder, saveOrder } = require('./_manapool')
+const { mpFetch, fetchOrder, saveOrder, releaseOrder } = require('./_manapool')
 
 const json = (event, statusCode, body) => ({ statusCode, headers: { ...corsHeaders(event), 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 
@@ -111,7 +111,7 @@ exports.handler = async (event) => {
           const u = await fetch(`${SUPABASE_URL}/rest/v1/manapool_orders?id=in.(${gone.map(encodeURIComponent).join(',')})`, {
             method: 'PATCH', headers: { ...H, Prefer: 'return=minimal' }, body: JSON.stringify({ needs_shipping: false, updated_at: new Date().toISOString() }),
           })
-          if (u.ok) cleared = gone.length
+          if (u.ok) { cleared = gone.length; for (const id of gone) await releaseOrder(SUPABASE_URL, SERVICE_KEY, id) }
         }
       }
       return json(event, 200, { ok: true, found: ids.length, saved, failed, cleared })
